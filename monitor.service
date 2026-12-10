@@ -1,0 +1,18 @@
+[Unit]
+Description=monitor.novaai.art system monitor
+After=network.target
+
+[Service]
+ExecStart=/usr/bin/python3 /opt/monitor/app.py
+Environment=HOST=127.0.0.1 PORT=8093
+# a real system user: DynamicUser accounts cannot talk to D-Bus here, which systemctl needs
+User=sysmon
+Group=sysmon
+Restart=on-failure
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target
