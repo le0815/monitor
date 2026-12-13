@@ -23,6 +23,7 @@ HOST = os.environ.get("HOST", "127.0.0.1")
 PORT = int(os.environ.get("PORT", "8093"))
 INTERVAL = float(os.environ.get("INTERVAL", "2"))
 HISTORY = int(os.environ.get("HISTORY", "450"))  # 450 * 2s = 15 minutes
+QUOTA_FILE = Path(os.environ.get("QUOTA_FILE", "/var/lib/monitor/quota.json"))  # written by quota.py
 CLK_TCK = os.sysconf("SC_CLK_TCK")
 PAGE_SIZE = os.sysconf("SC_PAGE_SIZE")
 SKIP_FS = {"proc", "sysfs", "tmpfs", "devtmpfs", "devpts", "cgroup", "cgroup2", "pstore", "bpf",
@@ -199,6 +200,14 @@ def temperatures():
     return out
 
 
+def quota():
+    """Claude/Codex plan usage collected by quota.py (root timer); None if not set up."""
+    try:
+        return json.loads(QUOTA_FILE.read_text())
+    except (OSError, ValueError):
+        return None
+
+
 def os_name():
     try:
         for line in read("/etc/os-release").splitlines():
@@ -224,7 +233,7 @@ class Sampler(threading.Thread):
         self.lock = threading.Lock()
         self.history = deque(maxlen=HISTORY)
         self.latest = {}
-        self.slow = {"services": [], "ports": [], "filesystems": []}
+        self.slow = {"services": [], "ports": [], "filesystems": [], "quota": quota()}
         self.static = {"hostname": socket.gethostname(), "os": os_name(), "kernel": os.uname().release,
                        "cpu_model": cpu_model(), "cores": os.cpu_count(), "interval": INTERVAL}
 
@@ -236,7 +245,8 @@ class Sampler(threading.Thread):
             time.sleep(INTERVAL)
             try:
                 if tick % 5 == 0:  # every ~10s: slower, less volatile data
-                    self.slow = {"services": services(), "ports": listening_ports(), "filesystems": filesystems()}  # noqa
+                    self.slow = {"services": services(), "ports": listening_ports(), "filesystems": filesystems(),  # noqa
+                                 "quota": quota()}
                 tick += 1
                 now = time.monotonic()
                 dt = now - prev_t

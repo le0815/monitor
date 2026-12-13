@@ -1,0 +1,15 @@
+[Unit]
+Description=Collect Claude/Codex quota for monitor.novaai.art
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+# root: the OAuth tokens are in /root. Output (no secrets) goes to /var/lib/monitor.
+ExecStart=/usr/bin/python3 /opt/monitor/quota.py
+StateDirectory=monitor
+StateDirectoryMode=0755
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
