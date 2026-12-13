@@ -47,6 +47,12 @@ td.cmd{max-width:0;width:100%;overflow:hidden;text-overflow:ellipsis;color:var(-
 .dot{width:8px;height:8px;border-radius:50%;flex:none;background:var(--ok)}
 .dot.bad{background:var(--bad)}.dot.mute{background:var(--mute)}
 .ports{display:flex;flex-wrap:wrap;gap:6px}
+.quota{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:12px 28px}
+.quota h3{font-size:15px;margin:0 0 8px;display:flex;align-items:center;gap:8px}
+.quota .w{margin-bottom:10px;font-size:13px;font-variant-numeric:tabular-nums}
+.quota .w .row{display:flex;justify-content:space-between;gap:8px}
+.quota .w .row span:last-child{color:var(--mute)}
+.quota .err{color:var(--bad);font-size:13px}
 @media (max-width:1100px){.tile{grid-column:span 4}.chart,.half{grid-column:span 12}.third{grid-column:span 6}}
 @media (max-width:640px){.tile{grid-column:span 6}.third{grid-column:span 12}main{padding:12px}}
 </style>
@@ -64,6 +70,8 @@ td.cmd{max-width:0;width:100%;overflow:hidden;text-overflow:ellipsis;color:var(-
   <section class="card tile"><h2>Load</h2><div class="v" id="t-load">–</div><div class="s" id="t-load-s"></div></section>
   <section class="card tile"><h2>Network</h2><div class="v" id="t-net" style="font-size:20px;line-height:1.7">–</div><div class="s" id="t-net-s"></div></section>
   <section class="card tile"><h2>Uptime</h2><div class="v" id="t-up">–</div><div class="s" id="t-up-s"></div></section>
+
+  <section class="card full" id="quota-card" hidden><h2>AI plan quota <span id="quota-upd"></span></h2><div class="quota" id="quota"></div></section>
 
   <section class="card chart"><h2>CPU &amp; memory <span id="range"></span></h2><canvas id="c-cpu"></canvas>
     <div class="legend"><span><i style="background:var(--cpu)"></i>CPU %</span><span><i style="background:var(--mem)"></i>Memory %</span></div></section>
@@ -122,10 +130,30 @@ function draw() {
 
 function setBar(id, p) { const b = $(id); b.style.width = Math.min(p, 100) + "%"; const c = color(p); if (c) b.style.background = c; else b.style.removeProperty("background"); if (!c && id !== "b-cpu") b.style.background = id === "b-mem" ? "var(--mem)" : "var(--rd)"; }
 
+const until = t => { const s = t - Date.now() / 1000; return s <= 0 ? "now" : s < 3600 ? Math.ceil(s / 60) + "m" : dur(s); };
+function renderQuota(q) {
+  $("quota-card").hidden = !q;
+  if (!q) return;
+  const age = Date.now() / 1000 - q.updated;
+  $("quota-upd").innerHTML = (age > 600 ? '<span class="pill warn">stale · </span>' : "") + "updated " + esc(new Date(q.updated * 1000).toLocaleTimeString());
+  $("quota").innerHTML = q.providers.map(p => {
+    let h = '<div><h3>' + esc(p.name) + (p.plan ? ' <span class="pill">' + esc(p.plan) + '</span>' : "") +
+      (p.ok ? (p.limit_reached ? ' <span class="pill bad">limit reached</span>' : ' <span class="pill ok">available</span>') : "") + '</h3>';
+    if (!p.ok) return h + '<div class="err">' + esc(p.error) + '</div></div>';
+    h += p.windows.map(w => { const u = w.used == null ? 0 : w.used;
+      return '<div class="w"><div class="row"><span>' + esc(w.label) + ' · <b>' + u.toFixed(0) + '% used</b></span><span>' +
+        (w.resets_at ? 'resets in ' + until(w.resets_at) + ' · ' + esc(new Date(w.resets_at * 1000).toLocaleString([], {weekday: "short", hour: "2-digit", minute: "2-digit"})) : "") +
+        '</span></div><div class="bar"><b style="width:' + Math.min(u, 100) + '%;background:' + (color(u) || "var(--cpu)") + '"></b></div></div>'; }).join("");
+    if (p.extra) h += '<div class="s" style="color:var(--mute);font-size:12.5px">' + esc(p.extra.credits != null ? "credits: " + p.extra.credits : "extra usage: " + p.extra.used + " / " + p.extra.limit + " " + (p.extra.currency || "")) + '</div>';
+    return h + '</div>';
+  }).join("");
+}
+
 function render(s) {
   document.title = s.hostname + " · Monitor";
   $("host").textContent = s.hostname;
   $("sys").textContent = s.os + " · kernel " + s.kernel + " · " + s.cores + "× " + s.cpu_model;
+  renderQuota(s.quota);
   if (s.warming_up) return;
   $("t-cpu").textContent = s.cpu.toFixed(1) + "%"; $("t-cpu-s").textContent = "iowait " + s.iowait.toFixed(1) + "% · " + s.procs.count + " procs"; setBar("b-cpu", s.cpu);
   const m = s.mem, mp = 100 * m.used / m.total;

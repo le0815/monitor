@@ -11,12 +11,16 @@ A small live system monitor for a Linux server, served at monitor.novaai.art.
 
 CPU (total and per core), memory and swap, load average, uptime, disk usage per filesystem, disk I/O, network traffic per interface, top processes by CPU or memory, systemd services (failed ones first) and listening ports.
 
+It also shows the plan quota of **Claude** (Claude Code login) and **Codex** (ChatGPT login): 5-hour and weekly usage with reset times. `quota.py` runs as root every 2 minutes from `monitor-quota.timer`, reads the OAuth tokens in `/root/.claude/.credentials.json` and `/root/.codex/auth.json` (read only, it never refreshes them), asks the providers' usage endpoints and writes only percentages and reset times to `/var/lib/monitor/quota.json`. The app (user `sysmon`) reads that file, so it never sees the tokens. The card is hidden when the file does not exist. Both endpoints are the ones the official CLIs use and are not documented, so they may change.
+
 ## API
 
 | Path | Returns |
 | --- | --- |
 | `/api/stats` | latest snapshot (JSON) |
 | `/api/history` | time series: t, cpu, mem, rx, tx, read, write, load1 |
+
+`/api/stats` includes `quota` (the contents of `quota.json`, or `null`).
 
 ## Run locally
 
