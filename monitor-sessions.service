@@ -1,0 +1,19 @@
+[Unit]
+Description=Watch Claude Code / Codex sessions for monitor.novaai.art
+
+[Service]
+# root: the session files are in /root and /proc/<pid>/fd of root processes. Local reads only, no network.
+ExecStart=/usr/bin/python3 /opt/monitor/sessions.py --loop
+Restart=always
+RestartSec=5
+Nice=10
+StateDirectory=monitor
+StateDirectoryMode=0755
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+PrivateNetwork=yes
+
+[Install]
+WantedBy=multi-user.target
