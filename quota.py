@@ -19,12 +19,29 @@ CLAUDE_CREDS = Path(os.environ.get("CLAUDE_CREDS", "/root/.claude/.credentials.j
 CODEX_AUTH = Path(os.environ.get("CODEX_AUTH", "/root/.codex/auth.json"))
 
 
+MIN_AGE = 60          # never ask a provider twice within this many seconds (manual refresh spam)
+BACKOFF = 300         # wait this long after a 429 when the server sends no Retry-After
+BACKOFF_MAX = 3600
+
+
+class RateLimited(RuntimeError):
+    def __init__(self, retry_after):
+        super().__init__("rate limited")
+        self.retry_after = retry_after
+
+
 def get_json(url, headers):
     req = urllib.request.Request(url, headers={"Accept": "application/json", **headers})
     try:
         with urllib.request.urlopen(req, timeout=20) as r:
             return json.load(r)
     except urllib.error.HTTPError as e:
+        if e.code == 429:
+            try:
+                retry = int(e.headers.get("Retry-After", ""))
+            except ValueError:
+                retry = 0
+            raise RateLimited(retry) from None
         hint = " (token expired or revoked: open the CLI once to log in again)" if e.code in (401, 403) else ""
         raise RuntimeError(f"HTTP {e.code}{hint}") from None
     except urllib.error.URLError as e:
@@ -83,15 +100,37 @@ def codex():
     return res
 
 
+def previous():
+    try:
+        return {p["name"]: p for p in json.loads(OUT.read_text())["providers"]}
+    except (OSError, ValueError, KeyError, TypeError):
+        return {}
+
+
+def collect(name, fn, old):
+    """One provider. On failure keep the last good numbers and add the error to them."""
+    now = time.time()
+    if old.get("retry_at", 0) > now:
+        return old  # still backing off after a 429
+    if old.get("ok") and now - old.get("fetched_at", 0) < MIN_AGE:
+        return old  # fresh enough
+    keep = {k: v for k, v in old.items() if k in ("plan", "windows", "limit_reached", "extra", "fetched_at")} \
+        if old.get("windows") else {}
+    try:
+        return {**fn(), "ok": True, "fetched_at": now}
+    except RateLimited as e:
+        wait = e.retry_after or min(old.get("backoff", BACKOFF // 2) * 2, BACKOFF_MAX)
+        return {**keep, "name": name, "ok": False, "rate_limited": True, "backoff": wait, "retry_at": now + wait,
+                "error": f"rate limited by the provider, next try at {time.strftime('%H:%M', time.localtime(now + wait))}"}
+    except FileNotFoundError:
+        return {"name": name, "ok": False, "error": "not installed / not logged in on this server"}
+    except Exception as e:  # report, never crash: the page shows the error
+        return {**keep, "name": name, "ok": False, "error": str(e) or repr(e)}
+
+
 def main():
-    providers = []
-    for name, fn in (("Claude", claude), ("Codex", codex)):
-        try:
-            providers.append({**fn(), "ok": True})
-        except FileNotFoundError:
-            providers.append({"name": name, "ok": False, "error": "not installed / not logged in on this server"})
-        except Exception as e:  # report, never crash: the page shows the error
-            providers.append({"name": name, "ok": False, "error": str(e) or repr(e)})
+    old = previous()
+    providers = [collect(name, fn, old.get(name, {})) for name, fn in (("Claude", claude), ("Codex", codex))]
     OUT.parent.mkdir(parents=True, exist_ok=True)
     tmp = OUT.with_suffix(".tmp")
     tmp.write_text(json.dumps({"updated": time.time(), "providers": providers}))

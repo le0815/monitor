@@ -24,6 +24,10 @@ PORT = int(os.environ.get("PORT", "8093"))
 INTERVAL = float(os.environ.get("INTERVAL", "2"))
 HISTORY = int(os.environ.get("HISTORY", "450"))  # 450 * 2s = 15 minutes
 QUOTA_FILE = Path(os.environ.get("QUOTA_FILE", "/var/lib/monitor/quota.json"))  # written by quota.py
+# touching this file makes monitor-quota.path run quota.py now (the "refresh" button)
+QUOTA_TRIGGER = Path(os.environ.get("QUOTA_TRIGGER", "/run/monitor/quota-refresh"))
+QUOTA_COOLDOWN = 15  # seconds between manual refreshes
+SESSIONS_FILE = Path(os.environ.get("SESSIONS_FILE", "/var/lib/monitor/sessions.json"))  # written by sessions.py
 CLK_TCK = os.sysconf("SC_CLK_TCK")
 PAGE_SIZE = os.sysconf("SC_PAGE_SIZE")
 SKIP_FS = {"proc", "sysfs", "tmpfs", "devtmpfs", "devpts", "cgroup", "cgroup2", "pstore", "bpf",
@@ -200,12 +204,25 @@ def temperatures():
     return out
 
 
-def quota():
-    """Claude/Codex plan usage collected by quota.py (root timer); None if not set up."""
+def read_json(path):
     try:
-        return json.loads(QUOTA_FILE.read_text())
+        return json.loads(path.read_text())
     except (OSError, ValueError):
         return None
+
+
+def quota():
+    """Plan usage from quota.py merged with models and running sessions from sessions.py; None if neither runs."""
+    q, s = read_json(QUOTA_FILE), read_json(SESSIONS_FILE)
+    if q is None and s is None:
+        return None
+    q = q or {"updated": None, "providers": [{"name": "Claude", "ok": False, "error": "no quota data yet"},
+                                             {"name": "Codex", "ok": False, "error": "no quota data yet"}]}
+    if s:
+        for p in q["providers"]:
+            p["model"] = s.get("models", {}).get(p["name"])
+        q["sessions"], q["sessions_updated"] = s.get("sessions", []), s.get("updated")
+    return q
 
 
 def os_name():
@@ -233,7 +250,7 @@ class Sampler(threading.Thread):
         self.lock = threading.Lock()
         self.history = deque(maxlen=HISTORY)
         self.latest = {}
-        self.slow = {"services": [], "ports": [], "filesystems": [], "quota": quota()}
+        self.slow = {"services": [], "ports": [], "filesystems": []}
         self.static = {"hostname": socket.gethostname(), "os": os_name(), "kernel": os.uname().release,
                        "cpu_model": cpu_model(), "cores": os.cpu_count(), "interval": INTERVAL}
 
@@ -245,8 +262,7 @@ class Sampler(threading.Thread):
             time.sleep(INTERVAL)
             try:
                 if tick % 5 == 0:  # every ~10s: slower, less volatile data
-                    self.slow = {"services": services(), "ports": listening_ports(), "filesystems": filesystems(),  # noqa
-                                 "quota": quota()}
+                    self.slow = {"services": services(), "ports": listening_ports(), "filesystems": filesystems()}  # noqa
                 tick += 1
                 now = time.monotonic()
                 dt = now - prev_t
@@ -297,6 +313,22 @@ class Sampler(threading.Thread):
 
 
 SAMPLER = Sampler()
+_last_refresh = [0.0]
+_refresh_lock = threading.Lock()
+
+
+def request_quota_refresh():
+    """Ask the root collector for fresh numbers. Returns (http code, message)."""
+    with _refresh_lock:
+        wait = _last_refresh[0] + QUOTA_COOLDOWN - time.monotonic()
+        if wait > 0:
+            return 429, f"wait {int(wait) + 1}s"
+        try:
+            QUOTA_TRIGGER.write_text(str(time.time()))
+        except OSError as e:
+            return 503, f"refresh not available: {e.strerror}"
+        _last_refresh[0] = time.monotonic()
+        return 202, "refresh requested"
 INDEX = (BASE / "static" / "index.html").read_bytes()
 
 
@@ -320,16 +352,27 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(200, INDEX, "text/html; charset=utf-8")
         if path == "/api/stats":
             with SAMPLER.lock:
-                body = json.dumps(SAMPLER.latest or {**SAMPLER.static, "warming_up": True})
+                body = json.dumps({**(SAMPLER.latest or {**SAMPLER.static, "warming_up": True}), "quota": quota()})
             return self.send(200, body.encode(), "application/json")
         if path == "/api/history":
             with SAMPLER.lock:
                 body = json.dumps({"fields": ["t", "cpu", "mem", "rx", "tx", "read", "write", "load1"],
                                    "points": list(SAMPLER.history)})
             return self.send(200, body.encode(), "application/json")
+        if path == "/api/quota":
+            return self.send(200, json.dumps(quota()).encode(), "application/json")
         self.send(404, b"not found", "text/plain")
 
     do_HEAD = do_GET
+
+    def do_POST(self):
+        if self.path.split("?", 1)[0] != "/api/quota/refresh":
+            return self.send(404, b"not found", "text/plain")
+        # a custom header forces a CORS preflight, so other sites cannot trigger this with the user's login
+        if self.headers.get("X-Requested-With") != "monitor":
+            return self.send(403, b"forbidden", "text/plain")
+        code, msg = request_quota_refresh()
+        self.send(code, json.dumps({"message": msg}).encode(), "application/json")
 
     def log_message(self, *args):
         pass

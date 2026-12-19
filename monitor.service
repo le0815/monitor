@@ -13,6 +13,10 @@ NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=read-only
 PrivateTmp=yes
+# /run/monitor: the app touches quota-refresh here, monitor-quota.path reacts
+RuntimeDirectory=monitor
+RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=yes
 
 [Install]
 WantedBy=multi-user.target

@@ -1,0 +1,10 @@
+[Unit]
+Description=Refresh Claude/Codex quota when the dashboard asks
+
+[Path]
+# written by app.py (POST /api/quota/refresh), rate-limited there
+PathChanged=/run/monitor/quota-refresh
+Unit=monitor-quota.service
+
+[Install]
+WantedBy=paths.target
