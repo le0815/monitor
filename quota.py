@@ -2,10 +2,13 @@
 """Collect Claude and Codex plan quota for the monitor.
 
 Runs as root from monitor-quota.timer because the OAuth tokens live in /root.
-It only reads the tokens (never refreshes them, so the CLIs stay in charge of
-their own login) and writes percentages and reset times, no secrets, to
-OUT (default /var/lib/monitor/quota.json), which app.py reads.
+It only reads the tokens (never refreshes or rewrites them, so the CLIs stay in
+charge of their own login; codex_login.py is the only writer of auth.json on an
+account switch) and writes percentages and reset times, no secrets, to OUT
+(default /var/lib/monitor/quota.json), which app.py reads.
 """
+import base64
+import hashlib
 import json
 import os
 import time
@@ -50,6 +53,38 @@ def get_json(url, headers):
 
 def iso_ts(s):
     return datetime.fromisoformat(s.replace("Z", "+00:00")).timestamp() if s else None
+
+
+def jwt_claims(token):
+    """Payload of a JWT without checking the signature; {} if unreadable."""
+    try:
+        part = str(token).split(".")[1]
+        payload = json.loads(base64.urlsafe_b64decode(part + "=" * (-len(part) % 4)))
+        return payload if isinstance(payload, dict) else {}
+    except Exception:
+        return {}
+
+
+def jwt_email(token):
+    email = jwt_claims(token).get("email")
+    return email if isinstance(email, str) and email else None
+
+
+def account_key(account_id, email):
+    return hashlib.sha256(f"{account_id or ''}:{email or ''}".encode()).hexdigest()[:16]
+
+
+def codex_account():
+    """(account_key, email) for the Codex login on disk, or (None, None)."""
+    try:
+        a = json.loads(CODEX_AUTH.read_text())
+        t = a.get("tokens") if isinstance(a, dict) else None
+    except (OSError, ValueError):
+        return None, None
+    if not isinstance(t, dict):
+        return None, None
+    email = jwt_email(t.get("id_token"))
+    return account_key(t.get("account_id"), email), email
 
 
 def claude():
@@ -130,7 +165,16 @@ def collect(name, fn, old):
 
 def main():
     old = previous()
-    providers = [collect(name, fn, old.get(name, {})) for name, fn in (("Claude", claude), ("Codex", codex))]
+    claude_entry = collect("Claude", claude, old.get("Claude", {}))
+    codex_old = old.get("Codex", {})
+    current_key, email = codex_account()
+    if codex_old.get("account_key") is not None and codex_old.get("account_key") != current_key:
+        codex_old = {}  # account switched: nothing from the old login may survive
+    codex_entry = collect("Codex", codex, codex_old)
+    codex_entry["account_key"] = current_key
+    if email:  # also when the usage request failed
+        codex_entry["account"] = email
+    providers = [claude_entry, codex_entry]
     OUT.parent.mkdir(parents=True, exist_ok=True)
     tmp = OUT.with_suffix(".tmp")
     tmp.write_text(json.dumps({"updated": time.time(), "providers": providers}))

@@ -1,0 +1,20 @@
+[Unit]
+Description=Switch the Codex account for monitor.novaai.art
+After=network-online.target
+Wants=network-online.target
+OnSuccess=monitor-quota.service
+
+[Service]
+Type=oneshot
+TimeoutStartSec=20min
+# root: replaces /root/.codex/auth.json after a `codex login` in a throw-away CODEX_HOME
+ExecStart=/usr/bin/python3 /opt/monitor/codex_login.py
+Environment=HOME=/root PATH=/root/n/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+# /var/lib/monitor must stay traversable for the unprivileged app; codex_login.py creates its work dir 0700
+StateDirectory=monitor monitor-codex-login
+StateDirectoryMode=0755
+ReadWritePaths=/root/.codex
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes

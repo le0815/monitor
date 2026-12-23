@@ -6,10 +6,12 @@ HISTORY samples in memory. Endpoints:
   /             -> dashboard (static HTML + JS, polls the API)
   /api/stats    -> latest snapshot (JSON)
   /api/history  -> time series for the charts (JSON)
+  /api/codex/login -> state of the Codex account switch (codex_login.py does the login)
 Standard library only. Access control is done by nginx (basic auth).
 """
 import json
 import os
+import secrets
 import socket
 import subprocess
 import threading
@@ -27,6 +29,12 @@ QUOTA_FILE = Path(os.environ.get("QUOTA_FILE", "/var/lib/monitor/quota.json"))  
 # touching this file makes monitor-quota.path run quota.py now (the "refresh" button)
 QUOTA_TRIGGER = Path(os.environ.get("QUOTA_TRIGGER", "/run/monitor/quota-refresh"))
 QUOTA_COOLDOWN = 15  # seconds between manual refreshes
+LOGIN_TRIGGER = Path(os.environ.get("LOGIN_TRIGGER", "/run/monitor/codex-login"))
+LOGIN_CANCEL = Path(os.environ.get("LOGIN_CANCEL", "/run/monitor/codex-login-cancel"))
+LOGIN_STATE = Path(os.environ.get("LOGIN_STATE", "/var/lib/monitor/codex-login.json"))
+LOGIN_START_TIMEOUT = 20       # helper did not pick up the trigger within this many seconds
+LOGIN_STARTING_STALE = 60      # helper left state "starting" this long -> consider it dead
+LOGIN_WAITING_GRACE = 10       # extra seconds after expires_at before a silent helper is "expired"
 SESSIONS_FILE = Path(os.environ.get("SESSIONS_FILE", "/var/lib/monitor/sessions.json"))  # written by sessions.py
 CLK_TCK = os.sysconf("SC_CLK_TCK")
 PAGE_SIZE = os.sysconf("SC_PAGE_SIZE")
@@ -329,6 +337,120 @@ def request_quota_refresh():
             return 503, f"refresh not available: {e.strerror}"
         _last_refresh[0] = time.monotonic()
         return 202, "refresh requested"
+
+
+_login_lock = threading.Lock()
+_login_pending = None  # {"id", "started" (monotonic), "started_at" (epoch)}
+LOGIN_VALID_STATES = {"idle", "starting", "waiting", "success", "error", "cancelled", "expired"}
+
+
+def empty_login_state():
+    return {"id": None, "status": "idle", "url": None, "expires_at": None,
+            "account": None, "error": None, "updated": None}
+
+
+def read_login_state():
+    try:
+        data = json.loads(LOGIN_STATE.read_text())
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def normalize_login_state(data, now=None):
+    now = time.time() if now is None else now
+    st = empty_login_state()
+    if isinstance(data, dict):
+        if isinstance(data.get("id"), str):
+            st["id"] = data["id"]
+        if data.get("status") in LOGIN_VALID_STATES:
+            st["status"] = data["status"]
+        for key in ("url", "account", "error"):
+            if isinstance(data.get(key), str):
+                st[key] = data[key]
+        for key in ("expires_at", "updated"):
+            v = data.get(key)
+            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                st[key] = v
+    if st["status"] == "starting" and (st["updated"] is None or now - st["updated"] > LOGIN_STARTING_STALE):
+        st["status"] = "error"
+        st["error"] = st["error"] or "login helper stopped responding"
+    if st["status"] == "waiting" and st["expires_at"] is not None \
+            and now > st["expires_at"] + LOGIN_WAITING_GRACE:
+        st["status"] = "expired"
+    if st["status"] != "success":
+        st["account"] = None
+    if st["status"] != "waiting":
+        st["url"] = None
+    return st
+
+
+def _codex_login_state_locked():
+    global _login_pending
+    now = time.time()
+    raw = read_login_state()
+    file_state = normalize_login_state(raw, now)
+    pending = _login_pending
+    if pending is not None:
+        if raw is not None and raw.get("id") == pending["id"]:
+            _login_pending = None
+            return file_state
+        st = empty_login_state()
+        st["id"] = pending["id"]
+        st["updated"] = pending.get("started_at")
+        if time.monotonic() - pending["started"] <= LOGIN_START_TIMEOUT:
+            st["status"] = "starting"
+        else:
+            st["status"] = "error"
+            st["error"] = "login helper did not start"
+        return st
+    return file_state
+
+
+def ssh_target():
+    """user@host for the port-forward command. The site name may point to a CDN, so use this server's own address."""
+    if os.environ.get("SSH_TARGET"):
+        return os.environ["SSH_TARGET"]
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("192.0.2.1", 9))  # UDP connect sends nothing, it only picks the outgoing address
+            return "root@" + s.getsockname()[0]
+    except OSError:
+        return "root@" + socket.gethostname()
+
+
+def codex_login_state():
+    with _login_lock:
+        return {**_codex_login_state_locked(), "ssh_target": ssh_target()}
+
+
+def start_codex_login():
+    global _login_pending
+    with _login_lock:
+        st = _codex_login_state_locked()
+        if st["status"] in ("starting", "waiting"):
+            return 409, {"message": "a login is already in progress"}
+        req_id = secrets.token_hex(8)
+        try:
+            LOGIN_TRIGGER.write_text(req_id)
+        except OSError as e:
+            return 503, {"message": f"login not available: {e.strerror or e}"}
+        _login_pending = {"id": req_id, "started": time.monotonic(), "started_at": time.time()}
+        return 202, {"message": "login started", "id": req_id}
+
+
+def cancel_codex_login():
+    with _login_lock:
+        st = _codex_login_state_locked()
+        if st["status"] not in ("starting", "waiting") or not st["id"]:
+            return 409, {"message": "no login in progress"}
+        try:
+            LOGIN_CANCEL.write_text(st["id"])
+        except OSError as e:
+            return 503, {"message": f"cancel not available: {e.strerror or e}"}
+        return 202, {"message": "cancel requested"}
+
+
 INDEX = (BASE / "static" / "index.html").read_bytes()
 
 
@@ -361,18 +483,27 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(200, body.encode(), "application/json")
         if path == "/api/quota":
             return self.send(200, json.dumps(quota()).encode(), "application/json")
+        if path == "/api/codex/login":
+            return self.send(200, json.dumps(codex_login_state()).encode(), "application/json")
         self.send(404, b"not found", "text/plain")
 
     do_HEAD = do_GET
 
     def do_POST(self):
-        if self.path.split("?", 1)[0] != "/api/quota/refresh":
+        path = self.path.split("?", 1)[0]
+        if path not in ("/api/quota/refresh", "/api/codex/login", "/api/codex/login/cancel"):
             return self.send(404, b"not found", "text/plain")
         # a custom header forces a CORS preflight, so other sites cannot trigger this with the user's login
         if self.headers.get("X-Requested-With") != "monitor":
             return self.send(403, b"forbidden", "text/plain")
-        code, msg = request_quota_refresh()
-        self.send(code, json.dumps({"message": msg}).encode(), "application/json")
+        if path == "/api/quota/refresh":
+            code, msg = request_quota_refresh()
+            body = {"message": msg}
+        elif path == "/api/codex/login":
+            code, body = start_codex_login()
+        else:
+            code, body = cancel_codex_login()
+        self.send(code, json.dumps(body).encode(), "application/json")
 
     def log_message(self, *args):
         pass
