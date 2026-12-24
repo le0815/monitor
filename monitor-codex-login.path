@@ -1,0 +1,10 @@
+[Unit]
+Description=Switch the Codex account when the dashboard asks
+
+[Path]
+# written by app.py (POST /api/codex/login), one request id per login
+PathChanged=/run/monitor/codex-login
+Unit=monitor-codex-login.service
+
+[Install]
+WantedBy=paths.target
